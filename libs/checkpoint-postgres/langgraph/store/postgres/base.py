@@ -1455,8 +1455,12 @@ def get_distance_operator(store: Any) -> tuple[str, str]:
         # Final: "-(sv.embedding <#> %s::%s)"
         return "sv.embedding <#> %s::%s", "-(scored.neg_score)"
     else:  # cosine similarity
-        # Final:  "1 - (sv.embedding <=> %s::%s)"
-        return "sv.embedding <=> %s::%s", "1 - scored.neg_score"
+        # NaN (a zero vector) sorts past every real distance and is dropped
+        # by the inner LIMIT. Map it to distance 1 before that sort.
+        return (
+            "COALESCE(NULLIF(sv.embedding <=> %s::%s, 'NaN'), 1)",
+            "1 - scored.neg_score",
+        )
 
 
 def _ensure_index_config(

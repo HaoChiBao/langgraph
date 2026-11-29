@@ -20,6 +20,7 @@ from langgraph.store.base import (
     PutOp,
     SearchOp,
 )
+from langgraph.store.memory import InMemoryStore
 from psycopg import AsyncConnection
 
 from langgraph.checkpoint.postgres import _ainternal
@@ -620,6 +621,54 @@ async def test_vector_search_edge_cases(vector_store: AsyncPostgresStore) -> Non
     results = await vector_store.asearch(("test",), query=special_query)
     assert len(results) == 1
     assert results[0].score < perfect_score
+
+
+@pytest.mark.parametrize("vector_type", ["vector", "halfvec"])
+async def test_cosine_zero_vector_ranks_with_in_memory(vector_type: str) -> None:
+    """Zero-vector cosine distance ranks like InMemoryStore under a tight limit."""
+
+    def embed(texts: list[str]) -> list[list[float]]:
+        named = {
+            "exact": [1.0, 0.0, 0.0, 0.0],
+            "zero": [0.0, 0.0, 0.0, 0.0],
+        }
+        return [list(named.get(text, [-1.0, 0.0, 0.0, 0.0])) for text in texts]
+
+    embed.dims = 4  # type: ignore[attr-defined]
+    index = {"dims": 4, "embed": embed, "fields": ["text"]}
+    ns = ("test",)
+    # One exact match, one zero vector, and enough opposite vectors that a
+    # NaN distance is dropped by the inner candidate LIMIT.
+    docs = [("exact", "exact"), ("zero", "zero")] + [
+        (f"opp{i}", f"opp{i}") for i in range(6)
+    ]
+    limit = 3
+
+    memory = InMemoryStore(index=index)
+    for key, text in docs:
+        memory.put(ns, key, {"text": text})
+    expected = memory.search(ns, query="exact", limit=limit)
+
+    async with _create_vector_store(
+        vector_type,
+        "cosine",
+        embed,
+        text_fields=["text"],
+    ) as store:
+        for key, text in docs:
+            await store.aput(ns, key, {"text": text})
+        results = await store.asearch(ns, query="exact", limit=limit)
+
+    assert [item.key for item in expected[:2]] == ["exact", "zero"]
+    assert expected[1].score == pytest.approx(0.0)
+    assert expected[2].score is not None and expected[2].score < 0
+    assert len(results) == limit
+    assert [item.key for item in results[:2]] == ["exact", "zero"]
+    assert results[0].score == pytest.approx(expected[0].score)
+    assert results[1].score == pytest.approx(0.0)
+    assert results[2].key.startswith("opp")
+    assert results[2].score == pytest.approx(expected[2].score)
+    assert results[2].score < 0
 
 
 @pytest.mark.parametrize(
